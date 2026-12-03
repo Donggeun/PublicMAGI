@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,9 +33,27 @@ from urllib.parse import parse_qs, quote, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gcal  # noqa: E402  같은 폴더의 구글 캘린더 모듈
 import proposals  # noqa: E402  제안서 v2 엔진 (같은 폴더)
+from live_output import LiveOutput, PipeCapture
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "web"
+IS_WIN = os.name == "nt"
+FORCE_KILL = getattr(signal, "SIGKILL", signal.SIGTERM)
+
+
+def _exe_stem(cmd: str) -> str:
+    """실행 파일 이름에서 확장자(.exe/.cmd/.bat 등)를 뗀 소문자 CLI 이름."""
+    if not cmd:
+        return ""
+    p = Path(cmd)
+    return p.stem.lower() if IS_WIN and p.suffix.lower() in (".exe", ".cmd", ".bat", ".com", ".ps1") else p.name
+
+
+def _win_wrap_cmd(args: list[str]) -> list[str]:
+    """Windows에서 .cmd/.bat 래퍼는 CreateProcess로 직접 실행되지 않으므로 cmd /c로 감싼다."""
+    if IS_WIN and args and Path(args[0]).suffix.lower() in (".cmd", ".bat"):
+        return ["cmd", "/c", *args]
+    return args
 
 
 def _resolve_storage_dir(raw: str | None, default: Path) -> Path:
@@ -589,7 +608,8 @@ class AgentPrefs:
             try:
                 path = search_path(os.environ.get("PATH", ""))
                 exe = shutil.which(cmd[0], path=path) or cmd[0]
-                res = subprocess.run([exe] + list(cmd[1:]), capture_output=True, text=True, timeout=60,
+                res = subprocess.run(_win_wrap_cmd([exe] + list(cmd[1:])), capture_output=True, text=True,
+                                     encoding="utf-8", errors="replace", timeout=60,
                                      env=dict(os.environ, PATH=path), stdin=subprocess.DEVNULL)
                 found = []
                 for line in ANSI_RE.sub("", res.stdout or "").splitlines():
@@ -865,7 +885,18 @@ def turn_role(turn: int, total: int, position: int, cont: bool) -> str:
 
 CAN_WRITE = {"free", "edit", "final"}
 
+
+def response_role(mode: str, turn: int, total: int, position: int, cont: bool) -> str:
+    if mode == "parallel":
+        if turn == 1 and total > 1 and not cont:
+            return "parallel_plan"
+        if total == 1 and not cont and position > 0:
+            return "parallel_review"
+    return turn_role(turn, total, position, cont)
+
 ROLE_TEXT = {
+    "parallel_plan": "첫 계획 턴이다. 모두 같은 맥락에서 동시에 계획과 완료 조건을 제시한다. 아직 수정하지 않는다. 다음 턴부터 첫 AI가 수정한다.",
+    "parallel_review": "동시 응답 차례다. 이번 차례 다른 AI의 답변은 아직 없다. 같은 질문에 독립적으로 답한다. 파일 수정은 첫 AI가 맡으므로 너는 읽기와 의견 제시만 한다.",
     "free": "필요하면 바로 프로젝트 파일을 수정해도 된다. 단 사용자가 특정 AI에게 작업을 맡겼다면 그 AI만 수정하고, 나머지는 의견과 검토만 한다.",
     "plan": "1턴이다. 아직 수정하지 않는다. 사용자 요구를 해석하고, 무엇을 어떻게 바꿀지 계획과 완료 조건을 제시한다. 다음 턴부터 네가 수정한다.",
     "review": "1턴이다. 수정하지 않는다. 선행 AI의 계획을 검토해서 빠진 것, 위험한 것, 더 나은 방법을 짚는다.",
@@ -1774,7 +1805,7 @@ version: {version}
 SESSION_KINDS = {
     # json: 결과에서 세션 ID·본문·사용량을 읽기 위한 출력 형식, resume: 이어 부를 때 붙이는 인자
     # preset: 새 세션 ID를 미리 정해 주는 인자. 작업자가 중간에 멈춰도 그 세션을 이어 부를 수 있다.
-    "claude": {"json": ["--output-format", "json"], "resume": ["--resume", "{sid}"], "before_dash": False,
+    "claude": {"json": ["--output-format", "stream-json", "--verbose", "--include-partial-messages"], "resume": ["--resume", "{sid}"], "before_dash": False,
                "preset": ["--session-id", "{sid}"]},
     "codex": {"json": ["--json"], "resume": ["resume", "{sid}"], "before_dash": True},
     "agy": {"json": ["--output-format", "json"], "resume": ["--conversation", "{sid}"], "before_dash": False},
@@ -1784,7 +1815,7 @@ SESSION_KINDS = {
 def session_kind(a: dict) -> str:
     if not CONFIG.get("sessions", True) or a.get("session") is False:
         return ""
-    name = Path((a.get("command") or [""])[0]).name
+    name = _exe_stem((a.get("command") or [""])[0])
     return name if name in SESSION_KINDS else ""
 
 
@@ -2401,7 +2432,7 @@ TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.@/\-]{1,80}$")
 
 
 def cli_name(aid: str) -> str:
-    return Path((AGENTS.get(aid, {}).get("command") or [""])[0]).name
+    return _exe_stem((AGENTS.get(aid, {}).get("command") or [""])[0])
 
 
 def tool_key(name: str) -> str:
@@ -2453,7 +2484,8 @@ class Tools:
             items, raw, err = [], [], ""
             for sub in TOOL_LIST_CMDS[cli]:
                 try:
-                    r = subprocess.run([exe, *sub], cwd=str(cwd), env=env, capture_output=True, text=True, timeout=90)
+                    r = subprocess.run(_win_wrap_cmd([exe, *sub]), cwd=str(cwd), env=env, capture_output=True,
+                                       text=True, encoding="utf-8", errors="replace", timeout=90)
                     txt = ((r.stdout or "") + ("\n" + r.stderr if r.returncode else "")).strip()
                     raw.append(f"$ {cli} {' '.join(sub)}\n{txt}")
                     if r.returncode == 0:
@@ -2561,7 +2593,7 @@ def apply_tool_allow(args: list[str], aid: str, names: list[str]) -> list[str]:
     """허용한 도구를 CLI 인자에 반영한다."""
     if not names:
         return args
-    cli = Path(args[0]).name if args else ""
+    cli = _exe_stem(args[0]) if args else ""
     if cli == "claude" and "--allowedTools" in args:
         i = args.index("--allowedTools") + 1
         cur = args[i].split(",")
@@ -2594,7 +2626,7 @@ def install_allowed(aid: str, command: str) -> list[str] | None:
     except ValueError:
         return None
     cli = cli_name(aid)
-    if not parts or Path(parts[0]).name != cli or any(c in command for c in (";", "&&", "||", "|", "`", "$(", ">", "<")):
+    if not parts or _exe_stem(parts[0]) != cli or any(c in command for c in (";", "&&", "||", "|", "`", "$(", ">", "<")):
         return None
     if not any(parts[1:1 + len(p)] == p for p in TOOL_INSTALL_CMDS.get(cli, [])):
         return None
@@ -2608,7 +2640,8 @@ def run_install(aid: str, parts: list[str]) -> tuple[bool, str]:
     parts[0] = shutil.which(parts[0], path=env["PATH"]) or parts[0]
     cwd = project_path(next(iter(PROJECTS.values()))) if PROJECTS else ROOT
     try:
-        r = subprocess.run(parts, cwd=str(cwd), env=env, capture_output=True, text=True, timeout=300)
+        r = subprocess.run(_win_wrap_cmd(parts), cwd=str(cwd), env=env, capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=300)
     except (OSError, subprocess.TimeoutExpired) as e:
         return False, str(e)
     out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
@@ -2754,12 +2787,18 @@ def build_prompt(project: str, tid: str, agent: str, order: list[str], position:
         summary, window, cut = context_of(project, tid)
     names = " → ".join(AGENTS[x]["name"] for x in order)
     rules = ", ".join(proj.get("rules", [])) or "(없음)"
-    role = turn_role(turn, total, position, cont)
+    role = response_role(mode, turn, total, position, cont)
     if mode == "worker":
         situation = ("너는 지금 MAGI 제안서의 작업자다(네 안방). 다른 AI들도 각자 자기 몫을 동시에 작업하고 있다. "
                      "MAGI의 마지막 지시를 끝까지 혼자 처리하고, 맡지 않은 파일은 고치지 않는다.")
     elif mode == "single":
         situation = f"사용자가 {a['name']}에게만 말했다. 너 혼자 대답한다."
+    elif mode == "parallel":
+        situation = ("동시 응답 모드다. 이번 동시 응답 묶음은 모두 같은 시점의 대화 맥락을 받는다. "
+                     "이번 묶음의 다른 AI 답변을 읽거나 기다리지 말고 독립적으로 답한다. "
+                     f"파일 수정 담당은 {AGENTS[order[0]]['name']}다. "
+                     "연속 턴에서는 첫 턴을 동시에 계획하고, 이후 수정 담당이 수정한 뒤 나머지가 동시에 검토한다. "
+                     "이 모드에서는 헌장의 순차 발언 규칙 대신 이 동시 응답 규칙을 따른다.")
     else:
         situation = (f"발언 순서: {names}. 너는 {position + 1}번째다. "
                      + ("가장 먼저 말한다." if position == 0 else "앞사람의 대답을 읽고, 반복하지 말고 이어서 말한다."))
@@ -2858,10 +2897,20 @@ def build_summary_prompt(project: str, tid: str, agent: str) -> str:
 def search_path(base: str) -> str:
     """터미널 설정을 안 읽고 실행된 경우를 대비해, 흔한 설치 위치를 PATH 뒤에 붙인다."""
     home = Path.home()
-    extra = [home / ".local/bin", home / ".npm-global/bin", home / ".bun/bin",
-             home / ".antigravity/bin", home / ".gemini/bin",
-             Path("/opt/homebrew/bin"), Path("/usr/local/bin")]
-    extra += sorted(home.glob(".nvm/versions/node/*/bin"), reverse=True)
+    if IS_WIN:
+        appdata = Path(os.environ.get("APPDATA", home / "AppData/Roaming"))
+        local = Path(os.environ.get("LOCALAPPDATA", home / "AppData/Local"))
+        extra = [
+            home / ".local/bin", home / ".bun/bin",
+            home / ".antigravity/bin", home / ".antigravity/antigravity/bin", home / ".gemini/bin",
+            appdata / "npm", local / "Programs", local / "Microsoft/WindowsApps",
+            Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "nodejs",
+        ]
+    else:
+        extra = [home / ".local/bin", home / ".npm-global/bin", home / ".bun/bin",
+                 home / ".antigravity/bin", home / ".gemini/bin",
+                 Path("/opt/homebrew/bin"), Path("/usr/local/bin")]
+        extra += sorted(home.glob(".nvm/versions/node/*/bin"), reverse=True)
     path = [p for p in base.split(os.pathsep) if p]
     return os.pathsep.join(path + [str(p) for p in extra if p.is_dir() and str(p) not in path])
 
@@ -3415,7 +3464,9 @@ class Runner:
             r = self.rounds.get(key)
             if r is None:
                 return None
-            snap = {k: r.get(k) for k in ("order", "current", "kind", "turn", "total", "started", "state")}
+            snap = {k: r.get(k) for k in ("order", "current", "kind", "turn", "total", "started", "state", "live", "execution")}
+            snap["active"] = list(r.get("active", []))
+            snap["lives"] = dict(r.get("lives", {}))
         if snap.get("state") == "write_wait":
             project = key.split("/", 1)[0]
             with self.write_cv:
@@ -3430,7 +3481,7 @@ class Runner:
                 return False
             # 설정은 시작할 때 복사해 둔다. 진행 중에 모델을 바꾸거나 설정을 다시 읽어도 이 라운드는 그대로 간다.
             self.rounds[key] = {"order": order, "current": order[0] if kind == "summary" else None,
-                                "proc": None, "stop": False, "kind": kind, "turn": 1, "total": 1,
+                                "proc": None, "procs": {}, "stop": False, "kind": kind, "turn": 1, "total": 1,
                                 "write": False, "approve": "", "root_note": "", "started": time.time(), "state": "thinking",
                                 "cfg": json.loads(json.dumps(AGENTS)),
                                 "prefs": {aid: PREFS.get(aid) for aid in AGENTS}}
@@ -3461,6 +3512,18 @@ class Runner:
     @staticmethod
     def _kill(proc: subprocess.Popen, sig: int = signal.SIGTERM) -> None:
         """AI CLI는 별도 프로세스 그룹으로 띄우므로, 그 CLI가 띄운 하위 프로세스까지 함께 끈다."""
+        if IS_WIN:
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                )
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            return
         try:
             os.killpg(proc.pid, sig)
         except (ProcessLookupError, PermissionError, OSError):
@@ -3488,9 +3551,9 @@ class Runner:
         if self._wait_clear(wait):
             return True
         with self.lock:
-            procs = [r["proc"] for r in self.rounds.values() if r.get("proc")]
+            procs = [p for r in self.rounds.values() for p in self._processes(r)]
         for proc in procs:
-            self._kill(proc, signal.SIGKILL)
+            self._kill(proc, FORCE_KILL)
         # CLI가 죽은 뒤 라운드 스레드가 멈춤 시점 저장(git)까지 끝내도록 한 번 더 기다린다.
         return self._wait_clear(15)
 
@@ -3543,7 +3606,8 @@ class Runner:
             return False
         total = resume["total"] if resume else (turns if len(order) > 1 else 1)
         with self.lock:
-            self.rounds[key].update(total=total, approve=approve, root_note=root_note)
+            self.rounds[key].update(total=total, approve=approve, root_note=root_note,
+                                    execution="parallel" if mode == "parallel" else "sequential")
         threading.Thread(target=self._run, args=(key, project, tid, order, mode, total, cont, resume),
                          daemon=True).start()
         BUS.emit({"type": "threads", "project": project})
@@ -3702,9 +3766,10 @@ class Runner:
             if not r:
                 return
             r["stop"] = True
-            proc = r["proc"]
-        if proc and proc.poll() is None:
-            self._kill(proc)
+            procs = self._processes(r)
+        for proc in procs:
+            if proc.poll() is None:
+                self._kill(proc)
         with self.write_cv:
             self.write_cv.notify_all()
 
@@ -3721,9 +3786,10 @@ class Runner:
         while self.busy(key) and time.monotonic() < deadline:
             if not forced and time.monotonic() >= deadline - min(1.0, timeout / 2):
                 with self.lock:
-                    proc = (self.rounds.get(key) or {}).get("proc")
-                if proc and proc.poll() is None:
-                    self._kill(proc, signal.SIGKILL)
+                    procs = self._processes(self.rounds.get(key) or {})
+                for proc in procs:
+                    if proc.poll() is None:
+                        self._kill(proc, FORCE_KILL)
                 forced = True
             time.sleep(0.05)
         return not self.busy(key)
@@ -3732,11 +3798,35 @@ class Runner:
         with self.lock:
             return self.rounds[key]["stop"]
 
+    @staticmethod
+    def _processes(r: dict) -> list:
+        return list({id(p): p for p in [r.get("proc"), *r.get("procs", {}).values()] if p is not None}.values())
+
+    @staticmethod
+    def _agent_write(r: dict, agent: str) -> bool:
+        return bool(r.get("agent_write", {}).get(agent, r.get("write")))
+
     def _status(self, project: str, tid: str, **kw) -> None:
+        if kw.get("state") != "idle":
+            with self.lock:
+                r = self.rounds.get(f"{project}/{tid}", {})
+                if r.get("execution") == "parallel":
+                    kw.update(execution="parallel", active=list(r.get("active", [])))
         title = (STORE.thread(project, tid) or {}).get("title", tid)
         BUS.emit({"type": "status", "project": project, "thread": tid, "title": title, **kw})
 
     def _emit_msg(self, project: str, tid: str, msg: dict) -> dict:
+        if "seconds" in msg and msg.get("agent"):
+            with self.lock:
+                r = self.rounds.get(f"{project}/{tid}", {})
+                held = r.get("lives", {}).get(msg["agent"])
+                if held and held.get("complete"):
+                    r["lives"].pop(msg["agent"], None)
+                else:
+                    held = None
+            if held:
+                BUS.emit({"type": "live", "project": project, "thread": tid, "agent": msg["agent"],
+                          "live": None, "id": held["id"]})
         msg = STORE.add(project, tid, msg)
         title = (STORE.thread(project, tid) or {}).get("title", tid)
         BUS.emit({"type": "message", "project": project, "thread": tid, "title": title, "message": msg})
@@ -3769,6 +3859,76 @@ class Runner:
         self._emit_msg(project, tid, rec)
         BUS.emit({"type": "changes", "project": project, "thread": tid, "agent": agent, "sha": cp["short"]})
         return sha
+
+    def _parallel_batch(self, key: str, project: str, tid: str, order: list[str],
+                        steps: list, turn: int, total: int, cont: bool, diff: str,
+                        first_prompt: str, first_ctx: dict | None, first_role: str) -> dict:
+        """모든 프롬프트와 재시도용 맥락을 확정한 뒤 CLI를 시작한다.
+
+        묶음의 답변은 모두 끝난 뒤 기존 라운드 처리기로 넘긴다. 그러므로 순서별
+        승인 요청·체크포인트 처리를 유지하면서 서로의 이번 답변이 섞이지 않는다.
+        """
+        calls = {}
+        writes = {}
+        for n, (pos, agent) in enumerate(steps):
+            if PREFS.exhausted(agent):
+                continue
+            role = first_role if n == 0 else response_role("parallel", turn, total, pos, cont)
+            writes[agent] = role in CAN_WRITE
+            if n == 0:
+                ctx = dict(first_ctx) if first_ctx else None
+                if ctx:
+                    full = ctx["full"]()
+                    ctx["full"] = lambda full=full: full
+                calls[agent] = (first_prompt, ctx)
+                continue
+            full = build_prompt(project, tid, agent, order, pos, "parallel", turn, total, cont, diff=diff)
+            skey = self._session_key(key, agent, writes[agent])
+            sess = SESSIONS.get(project, tid, skey) if skey else None
+            prompt = full
+            if sess:
+                try:
+                    prompt = build_prompt(project, tid, agent, order, pos, "parallel", turn, total, cont,
+                                          diff=diff, since=sess)
+                except LookupError:
+                    SESSIONS.drop(project, tid, skey)
+                    sess = None
+            msgs = STORE.all(project, tid)
+            ctx = {"tid": tid, "skey": skey, "sess": sess, "full": lambda full=full: full,
+                   "last_id": msgs[-1]["id"] if msgs else "", "head": project_head(project)} if skey else None
+            calls[agent] = (prompt, ctx)
+        with self.lock:
+            self.rounds[key].update(agent_write=writes, active=list(calls))
+        self._status(project, tid, state="thinking", kind="round", order=order,
+                     current=steps[0][1], turn=turn, total=total, started=time.time())
+
+        def run(agent, prompt, ctx):
+            t0 = time.time()
+            try:
+                if self._stopped(key):
+                    return False, "사용자가 진행을 멈췄습니다.", 0
+                ok, text = self._call(key, project, agent, prompt, sess_ctx=ctx)
+                if ok and not self._stopped(key):
+                    data = {"id": uuid.uuid4().hex, "agent": agent, "text": text[-64000:],
+                            "activity": "응답 완료 · 함께 표시할 답변 대기 중", "complete": True}
+                    with self.lock:
+                        self.rounds[key].setdefault("lives", {})[agent] = data
+                    BUS.emit({"type": "live", "project": project, "thread": tid, "live": data})
+                return ok, text, round(time.time() - t0, 1)
+            except Exception as exc:
+                return False, f"호출 오류: {exc}", round(time.time() - t0, 1)
+            finally:
+                with self.lock:
+                    active = self.rounds[key].get("active", [])
+                    self.rounds[key]["active"] = [a for a in active if a != agent]
+                self._status(project, tid, state="thinking", kind="round", order=order,
+                             current=None, turn=turn, total=total, started=t0)
+
+        if not calls:
+            return {}
+        with ThreadPoolExecutor(max_workers=len(calls), thread_name_prefix="magi-answer") as pool:
+            futures = {a: pool.submit(run, a, *args) for a, args in calls.items()}
+            return {a: future.result() for a, future in futures.items()}
 
     def _run(self, key: str, project: str, tid: str, order: list[str], mode: str, total: int, cont: bool,
              resume: dict | None = None) -> None:
@@ -3817,10 +3977,11 @@ class Runner:
                     steps = [(resume["pos"], order[resume["pos"]])] + steps[resume["next"]:]
                 # 이 턴에서 수정 담당 자리가 비어 뒤로 넘어간 칸 수. 승계자가 멈췄다 이어 가면 그대로 되살린다.
                 lead_skip = resume.get("lead_skip", 0) if resume and turn == start_turn else 0
+                parallel_results = {}
                 for step, (i, agent) in enumerate(steps):
                     redo = bool(resume) and turn == start_turn and step == 0
                     pos = max(0, i - lead_skip)
-                    role = turn_role(turn, total, pos, cont)
+                    role = response_role(mode, turn, total, pos, cont)
                     handed = False   # 이 차례 수정 담당이 한도로 실패해 다음 AI에게 넘겼는가
                     if PREFS.exhausted(agent):
                         if pos == 0:
@@ -3864,11 +4025,24 @@ class Runner:
                         self._emit_checkpoint(project, tid, round_id, cp, "pre", turn=turn, total=total)
                     magi_before = magi_diff() if has_write_lock else ""
                     t0 = time.time()
-                    ok, text = self._call(key, project, agent, prompt, sess_ctx=sess_ctx)
+                    if mode == "parallel" and agent not in parallel_results and (role not in CAN_WRITE or (total == 1 and not cont)):
+                        batch = [(max(0, j - lead_skip), a) for j, a in steps[step:]]
+                        parallel_results.update(self._parallel_batch(key, project, tid, order, batch, turn, total,
+                                                                    cont, diff, prompt, sess_ctx, role))
+                    if agent in parallel_results:
+                        ok, text, elapsed = parallel_results[agent]
+                    else:
+                        with self.lock:
+                            self.rounds[key]["agent_write"] = {agent: role in CAN_WRITE}
+                            self.rounds[key]["active"] = [agent]
+                        self._status(project, tid, state="thinking", kind="round", order=order,
+                                     current=agent, turn=turn, total=total, started=t0)
+                        ok, text = self._call(key, project, agent, prompt, sess_ctx=sess_ctx)
+                        elapsed = round(time.time() - t0, 1)
                     if self._stopped(key):
                         break
                     msg = {"role": "agent" if ok else "system", "agent": agent, "round": round_id,
-                           "text": text, "seconds": round(time.time() - t0, 1), "turn": turn, "total": total}
+                           "text": text, "seconds": elapsed, "turn": turn, "total": total}
                     used = self._used_model(key, agent)
                     if used:
                         msg["model"] = used
@@ -3893,6 +4067,7 @@ class Runner:
                         requests = parse_approvals(text)
                         for req in requests:
                             req["order"], req["executor"], req["proposer"] = order, agent, agent
+                            req["execution"] = "parallel" if mode == "parallel" else "sequential"
                             # 실제 수정 턴의 위험 동작만 즉시 멈춘다. free는 끝까지 의견을 듣는다.
                             rest = len(steps) - step - 1 + (total - turn) * len(order)
                             if req["kind"] != "turns" and role in ("edit", "final") and rest > 0:
@@ -4058,7 +4233,7 @@ class Runner:
             g = self._group_out(key, agent, text)
             if g:
                 # Argon 같은 모델 전용 한도만 찬 것: 그 AI를 빼지 않고 대체 모델로 바로 다시 부른다.
-                skey = self._session_key(key, agent, bool((self.rounds.get(key) or {}).get("write")))
+                skey = self._session_key(key, agent, self._agent_write(self.rounds.get(key) or {}, agent))
                 ctx = dict(sess_ctx, skey=skey, sess=None) if sess_ctx else None
                 full = sess_ctx["full"]() if sess_ctx else prompt
                 ok, text = self._call_once(key, project, agent, full, summary, ctx)
@@ -4080,7 +4255,7 @@ class Runner:
         with self.lock:
             r = self.rounds.get(key, {})
             a = (r.get("cfg") or {}).get(agent) or AGENTS[agent]
-            prefs = _resolve_prefs(a, dict((r.get("prefs") or {}).get(agent) or {}), bool(r.get("write")), False)
+            prefs = _resolve_prefs(a, dict((r.get("prefs") or {}).get(agent) or {}), self._agent_write(r, agent), False)
         model = prefs.get("model") or ""
         for g in a.get("limit_groups") or []:
             if g.get("fallback") and any(model.startswith(m) for m in g.get("models", [])) and not model.startswith(g["fallback"]):
@@ -4136,7 +4311,7 @@ class Runner:
         stdin_text = prompt
         with self.lock:
             r = self.rounds.get(key, {})
-            write = bool(r.get("write"))
+            write = self._agent_write(r, agent)
             approve = r.get("approve", "") if write else ""
             a = (r.get("cfg") or {}).get(agent) or AGENTS[agent]
             prefs = resolve_prefs(a, dict((r.get("prefs") or {}).get(agent) or {}), write, summary)
@@ -4144,10 +4319,12 @@ class Runner:
                 self.rounds[key].setdefault("used", {})[agent] = prefs.get("model") or ""
                 self.rounds[key].setdefault("usage", {}).pop(agent, None)
         kind = session_kind(a) if sess_ctx and not summary else ""
+        # 세션을 쓰지 않는 호출·요약도 같은 출력 형식으로 중간 응답을 표시한다.
+        output_kind = kind or (_exe_stem(a["command"][0]) if _exe_stem(a["command"][0]) in SESSION_KINDS else "")
         sess = (sess_ctx or {}).get("sess") if kind else None
         preset_sid = ""
         command = a["command"] if write else a.get("read_command", a["command"])
-        if Path(command[0]).name == "agy":
+        if _exe_stem(command[0]) == "agy":
             warn = agy_hooks_ensure(project)
             if warn:
                 print(f"[경고] {warn}")
@@ -4189,6 +4366,12 @@ class Runner:
                 args[-1:-1] = add
             else:
                 args += add
+        elif output_kind:
+            add = list(SESSION_KINDS[output_kind]["json"])
+            if SESSION_KINDS[output_kind]["before_dash"] and args[-1] == "-":
+                args[-1:-1] = add
+            else:
+                args += add
         tid = key.split("/", 1)[1]
         with self.lock:
             no_over = bool((self.rounds.get(key) or {}).get("no_tool_overrides"))
@@ -4218,9 +4401,10 @@ class Runner:
             # 별도 프로세스 그룹: 멈춤·재시작 때 CLI가 띄운 하위 프로세스까지 한 번에 끄고,
             # 서버만 내려가 CLI가 잠금 없이 계속 파일을 고치는 고아 상태를 막는다.
             call_t0 = time.time()
-            proc = subprocess.Popen(args, cwd=str(cwd), env=env, text=True, start_new_session=True,
+            popen_kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if IS_WIN else {"start_new_session": True}
+            proc = subprocess.Popen(_win_wrap_cmd(args), cwd=str(cwd), env=env, text=True, **popen_kw,
                                     stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
         except FileNotFoundError:
             return False, f"'{args[0]}' 명령을 찾지 못했습니다. 설치와 PATH를 확인해 주세요."
         with self.lock:
@@ -4229,32 +4413,73 @@ class Runner:
                 self._kill(proc)
                 proc.communicate()
                 return False, "사용자가 진행을 멈췄습니다."
-            r["proc"] = proc
+            r.setdefault("procs", {})[agent] = proc
+            if r.get("execution") != "parallel":
+                r["proc"] = proc
         with self.lock:
             watch = bool((self.rounds.get(key) or {}).get("watch"))
+        live = LiveOutput(output_kind)
+        live_id = uuid.uuid4().hex
+        live_lock = threading.Lock()
+        live_dirty = threading.Event()
+        live_done = threading.Event()
+
+        def publish_live():
+            with live_lock:
+                data = {"id": live_id, "agent": agent, **live.snapshot()}
+            with self.lock:
+                r = self.rounds.get(key)
+                if not r or r.get("stop"):
+                    return
+                r.setdefault("lives", {})[agent] = data
+                if r.get("execution") != "parallel":
+                    r["live"] = data
+            BUS.emit({"type": "live", "project": project, "thread": tid, "live": data})
+
+        def on_line(line):
+            with live_lock:
+                if live.feed(line):
+                    live_dirty.set()
+
+        def publish_loop():
+            while not live_done.wait(0.15):
+                if live_dirty.is_set():
+                    live_dirty.clear()
+                    publish_live()
+
+        if output_kind == "agy":
+            live.activity = "응답 생성 중 · 완료 후 본문 표시"
+        publish_live()
+        publisher = threading.Thread(target=publish_loop, daemon=True)
+        publisher.start()
+        capture = PipeCapture(proc, stdin_text, on_line)
         try:
             if not watch:
-                stdout, stderr = proc.communicate(stdin_text, timeout=timeout)
+                proc.wait(timeout=timeout)
+                self._kill(proc, FORCE_KILL)  # 남은 자식이 출력 파이프를 잡고 있지 않게 한다.
+                stdout, stderr = capture.result()
             else:
                 # 작업자는 시간으로 자르지 않는다. 프로젝트 파일이 한참 동안 전혀 바뀌지 않을 때만 멈춘다.
                 stall = CONFIG.get("worker_stall_seconds", 1200)
                 cap = CONFIG.get("worker_max_seconds", 7200)
                 start = last = time.time()
                 sig = progress_signature(project)
-                first = True
                 while True:
                     try:
-                        stdout, stderr = proc.communicate(stdin_text if first else None, timeout=20)
+                        proc.wait(timeout=20)
+                        self._kill(proc, FORCE_KILL)
+                        stdout, stderr = capture.result()
                         break
                     except subprocess.TimeoutExpired:
-                        first = False
+                        pass
                     now = time.time()
                     cur = progress_signature(project)
                     if cur != sig:
                         sig, last = cur, now
                     if now - last > stall or now - start > cap:
-                        self._kill(proc, signal.SIGKILL)
-                        part, _ = proc.communicate()
+                        self._kill(proc, FORCE_KILL)
+                        proc.wait()
+                        part, _ = capture.result()
                         if kind:
                             # 멈춘 세션도 이어 부를 수 있게 남긴다(미리 정한 ID 또는 출력에 찍힌 ID).
                             sid = preset_sid or parse_cli_output(kind, part or "").get("sid", "") or (sess or {}).get("sid", "")
@@ -4263,13 +4488,25 @@ class Runner:
                         why = f"{int(stall // 60)}분 동안 파일 변화가 없어" if now - last > stall else f"{int(cap // 60)}분 상한에 닿아"
                         return False, f"{NO_RETRY_PREFIX} — {why} 멈췄습니다. 다음 지시에서 이어서 합니다."
         except subprocess.TimeoutExpired:
-            self._kill(proc, signal.SIGKILL)
-            proc.communicate()
+            self._kill(proc, FORCE_KILL)
+            proc.wait()
+            capture.result()
             return False, f"{NO_RETRY_PREFIX} — {timeout}초 안에 답이 없어 중단했습니다."
         finally:
+            live_done.set()
+            publisher.join()
             with self.lock:
                 if key in self.rounds:
-                    self.rounds[key]["proc"] = None
+                    r = self.rounds[key]
+                    if r.get("procs", {}).get(agent) is proc:
+                        r["procs"].pop(agent, None)
+                    if r.get("proc") is proc:
+                        r["proc"] = None
+                    if r.get("lives", {}).get(agent, {}).get("id") == live_id:
+                        r["lives"].pop(agent, None)
+                    if (r.get("live") or {}).get("id") == live_id:
+                        r.pop("live", None)
+            BUS.emit({"type": "live", "project": project, "thread": tid, "agent": agent, "live": None, "id": live_id})
             self._kill(proc)   # CLI가 끝난 뒤 남은 하위 프로세스(MCP 서버 등) 정리
         text = stdout
         if out_file:
@@ -4278,8 +4515,8 @@ class Runner:
             finally:
                 Path(out_file).unlink(missing_ok=True)
         text = (text or "").strip()
-        parsed = parse_cli_output(kind, stdout or "") if kind else {}
-        if kind and parsed and (kind != "codex" or not out_file or not text or text == (stdout or "").strip()):
+        parsed = parse_cli_output(output_kind, stdout or "") if output_kind else {}
+        if output_kind and parsed and (output_kind != "codex" or not out_file or not text or text == (stdout or "").strip()):
             text = (parsed.get("text") or "").strip()
         if parsed.get("error"):
             stderr = f"{stderr or ''}\n{parsed['error']}"
@@ -4287,13 +4524,14 @@ class Runner:
             PRESET_OFF[kind] = True     # 이 CLI가 세션 ID 지정을 모르면 끄고 다시 부른다
             return self._call_once(key, project, agent, prompt, summary, sess_ctx)
         if proc.returncode != 0 or not text or parsed.get("error"):
-            err = ((stderr or "").strip() or (stdout or "").strip()).splitlines()[-4:]
+            fallback = "CLI가 최종 응답을 완료하지 못했습니다." if output_kind in ("claude", "codex") else (stdout or "").strip()
+            err = ((stderr or "").strip() or fallback).splitlines()[-4:]
             detail = " / ".join(err) if err else "출력 없음"
             print(f"[{a['name']} 실패] 종료 코드 {proc.returncode}\n  stderr: {(stderr or '').strip()[-800:]}\n  stdout: {(stdout or '').strip()[-800:]}")
             return False, f"종료 코드 {proc.returncode}. {detail}"
         if kind:
             self._after_session_call(key, project, agent, sess_ctx, sess, parsed, text)
-        imgs = generated_images(Path(args[0]).name, stdout or "", text, call_t0, cwd)
+        imgs = generated_images(_exe_stem(args[0]), stdout or "", text, call_t0, cwd)
         with self.lock:
             if key in self.rounds:
                 self.rounds[key].setdefault("images", {})[agent] = imgs
@@ -4896,9 +5134,14 @@ class Handler(BaseHTTPRequestHandler):
             if not order:
                 return self._json(409, {"error": "exhausted"})
             mode = "single" if len(order) == 1 else "all"
+            execution = body.get("execution", "sequential")
+            if execution not in ("sequential", "parallel"):
+                return self._json(400, {"error": "invalid execution"})
+            if execution == "parallel" and len(order) > 1:
+                mode = "parallel"
             # 사용자가 직접 정한 턴 수는 상한을 두지 않는다. max_turns는 AI의 턴 요청에만 적용한다.
             turns = max(1, int(body.get("turns") or 1))
-            msg = {"role": "user", "text": text, "targets": order, "mode": mode}
+            msg = {"role": "user", "text": text, "targets": order, "mode": mode, "execution": execution}
             if turns > 1 and len(order) > 1:
                 msg["turns"] = turns
             if atts:
@@ -5016,6 +5259,7 @@ class Handler(BaseHTTPRequestHandler):
             msg = STORE.add(project, tid, {"role": "user", "text": text,
                                            "targets": order if turns or resume else [agent],
                                            "mode": resume["mode"] if resume else "single", "approval_note": root_note,
+                                           "execution": req.get("execution", "sequential"),
                                            "approval_of": mid, "decision": decision})
             BUS.emit({"type": "message", "project": project, "thread": tid, "message": msg})
             if resume:
@@ -5023,7 +5267,8 @@ class Handler(BaseHTTPRequestHandler):
                              cont=resume["cont"], resume=resume, root_note=root_note)
             elif decision != "deny":
                 if turns:
-                    RUNNER.start(project, tid, order, "all" if len(order) > 1 else "single", turns, approve=",".join(kinds), cont=True,
+                    next_mode = "parallel" if req.get("execution") == "parallel" else "all"
+                    RUNNER.start(project, tid, order, next_mode if len(order) > 1 else "single", turns, approve=",".join(kinds), cont=True,
                                  root_note=root_note)
                 elif (STORE.thread(project, tid) or {}).get("room"):
                     RUNNER.start_worker(project, tid, agent, approve=",".join(kinds))
@@ -5272,7 +5517,7 @@ SERVER: dict = {"srv": None, "restart": False}
 
 
 def server_info() -> dict:
-    code = [ROOT / "server" / "magi.py", ROOT / "server" / "guard.py"]
+    code = [ROOT / "server" / name for name in ("magi.py", "guard.py", "proposals.py", "live_output.py")]
     cfg = [ROOT / "config.json", ROOT / "config.local.json"]
     newer = lambda files, ts: any(f.exists() and f.stat().st_mtime > ts for f in files)
     return {"started": STARTED, "pid": os.getpid(), "stale": newer(code, STARTED),
@@ -5539,19 +5784,23 @@ def main() -> None:
         proposals.init(sys.modules[__name__])
         TOOLS.scan_all()
     except OSError as e:
-        if e.errno in (48, 98):  # macOS / Linux: 주소 사용 중
+        if e.errno in (48, 98, 10048):  # macOS / Linux / Windows: 주소 사용 중
             print(f"\n{port}번 포트를 이미 다른 MAGI가 쓰고 있습니다. 먼저 켜둔 허브를 끄고 다시 실행하세요.")
-            print(f"  끄는 명령: lsof -ti :{port} | xargs kill")
+            if IS_WIN:
+                print(f"  확인 명령: netstat -ano | findstr :{port}")
+            else:
+                print(f"  끄는 명령: lsof -ti :{port} | xargs kill")
             sys.exit(1)
         raise
     srv.daemon_threads = True
     SERVER["srv"] = srv
     # kill(SIGTERM)로 꺼져도 AI CLI 프로세스 그룹을 정리하고 나간다(별도 그룹이라 함께 죽지 않는다).
-    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=srv.shutdown, daemon=True).start())
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=srv.shutdown, daemon=True).start())
     for aid in AGENTS:
         PREFS.fetch_models(aid)
     print(f"MAGI 허브 실행 중" + ("  (모의 모드)" if MOCK else ""))
-    print(f"  이 맥에서:        http://127.0.0.1:{port}")
+    print(f"  이 컴퓨터에서:    http://127.0.0.1:{port}")
     if host in ("0.0.0.0", "::"):
         print(f"  같은 공유기에서:  http://{lan_ip()}:{port}   (로컬 네트워크만 허용)")
     try:
@@ -5564,7 +5813,11 @@ def main() -> None:
         srv.server_close()
     if SERVER["restart"]:
         print("\n서버를 다시 시작합니다.", flush=True)
-        os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve())] + sys.argv[1:])
+        cmd = [sys.executable, str(Path(__file__).resolve())] + sys.argv[1:]
+        if IS_WIN:
+            subprocess.Popen(cmd, cwd=str(ROOT))
+            return
+        os.execv(sys.executable, cmd)
 
 
 if __name__ == "__main__":

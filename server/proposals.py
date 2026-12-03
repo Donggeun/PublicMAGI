@@ -29,11 +29,11 @@ RETRY_EXHAUSTED_AFTER = float(__import__('os').environ.get('MAGI_EXHAUSTED_RETRY
 
 STATE_DRAFT, STATE_RUN, STATE_DONE, STATE_PAUSE = "초안", "진행 중", "완료", "일시정지"
 STATE_ALIASES = {"제작 중": STATE_RUN, "진행중": STATE_RUN, "작성 중": STATE_DRAFT}
-HEADER_KEYS = ["상태", "작성", "PM", "PM 추천", "출처 대화", "만든 날"]
+HEADER_KEYS = ["상태", "작성", "PM", "PM 추천", "참여 AI", "출처 대화", "만든 날"]
 
 SECTION_RE = re.compile(r"^###\s+(.+?)\s*(?:→|->)\s*(BP\s*\d+)\s*$")
 ITEM_RE = re.compile(r"^(\s*-\s*\[)([ xX])(\]\s*\[([A-Za-z]{1,3}\d{1,3})\]\s*)(.*)$")
-HEADER_RE = re.compile(r"^(상태|작성|PM 추천|PM|출처 대화|만든 날)\s*:\s*(.*)$")
+HEADER_RE = re.compile(r"^(상태|작성|PM 추천|PM|참여 AI|출처 대화|만든 날)\s*:\s*(.*)$")
 REVIEW_RE = re.compile(r"^\s*[*_`>]*\s*점검\s*[:：]\s*(통과|고침|보류)\s*(?:[—–\-:：]\s*(.*))?$", re.MULTILINE)
 VOTE_RE = re.compile(r"^\s*[*_`>]*\s*투표\s*[:：]\s*(넘어감|보류)\s*(?:[—–\-:：]\s*(.*))?$", re.MULTILINE)
 SCORE_RE = re.compile(r"^\s*점수\s*[:：]\s*\+1\s*([^\s—–\-]+)", re.MULTILINE)
@@ -131,7 +131,24 @@ def parse(text: str) -> dict:
     bps = [s["bp"] for s in sections if s["bp"]]
     if len(bps) != len(set(bps)):
         errors.append("BP 이름이 겹치는 구간이 있습니다.")
-    return {"title": title, "header": header, "state": state, "sections": sections, "items": items, "errors": errors}
+    participants, participant_errors = parse_participants(header.get("참여 AI", "전체"))
+    errors.extend(participant_errors)
+    return {"title": title, "header": header, "state": state, "sections": sections, "items": items,
+            "participants": participants, "participant_errors": participant_errors, "errors": errors}
+
+
+def parse_participants(value: str) -> tuple[list[str], list[str]]:
+    if value.strip() == "전체":
+        return list(H.AGENT_IDS), []
+    words = [w.strip() for w in re.split(r"[,/]", value) if w.strip()]
+    ids = [agent_id(w) for w in words]
+    if not words or any(a not in H.AGENT_IDS for a in ids):
+        return [], ["참여 AI는 전체 또는 AI 이름을 쉼표로 구분해 한 명 이상 지정해 주세요."]
+    return [a for a in H.AGENT_IDS if a in ids], []
+
+
+def participant_pool(doc: dict) -> list[str]:
+    return [a for a in available() if a in doc["participants"]]
 
 
 def assignment_errors(doc: dict) -> list[str]:
@@ -329,7 +346,7 @@ def score_counts(project: str, tid: str) -> dict[str, int]:
 
 def choose_pm(project: str, doc: dict, exclude: set[str] | None = None) -> tuple[str | None, str]:
     """PM 칸 → PM 추천 칸 → 출처 대화 점수 → 무작위. 명단에 없는 AI는 건너뛴다."""
-    pool = [a for a in available() if a not in (exclude or set())]
+    pool = [a for a in participant_pool(doc) if a not in (exclude or set())]
     if not pool:
         return None, "부를 수 있는 AI가 없습니다"
     for key, why in (("PM", "PM 칸 지정"), ("PM 추천", "PM 추천")):
@@ -386,7 +403,7 @@ def detail(project: str, pid: str) -> dict | None:
                                    "busy": H.RUNNER.busy(f"{project}/{w.get('room')}")}
                                for a, w in (run.get("jobs") or {}).items()}},
             "path": str(p.relative_to(H.project_path(H.PROJECTS[project]))) if p else "",
-            "mtime": p.stat().st_mtime if p else 0, "available": available()}
+            "mtime": p.stat().st_mtime if p else 0, "available": available(), "participants": doc["participants"]}
 
 
 TEMPLATE = """# {title}
@@ -395,6 +412,7 @@ TEMPLATE = """# {title}
 작성: {author}
 PM: {pm}
 PM 추천:
+참여 AI: 전체
 출처 대화: {source}
 만든 날: {date}
 
@@ -440,18 +458,50 @@ def handle(project: str, body: dict) -> tuple[int, dict]:
         text = p.read_text(encoding="utf-8")
         doc = parse(text)
         run = load_run(project, pid)
-        if act == "save":
+        if act == "set_participants":
+            selected = body.get("participants")
+            if (not isinstance(selected, list) or not selected
+                    or any(not isinstance(a, str) or a not in H.AGENT_IDS for a in selected)):
+                return 400, {"error": "참여 AI를 한 명 이상 올바르게 선택해 주세요."}
+            new = set_header(text, "참여 AI", ", ".join(name(a) for a in H.AGENT_IDS if a in selected))
+        elif act == "save":
             new = body.get("text", "")
+        else:
+            new = None
+        if new is not None:
             if not new.strip():
                 return 400, {"error": "빈 내용은 저장하지 않습니다."}
-            if body.get("mtime") and abs(float(body["mtime"]) - p.stat().st_mtime) > 0.001:
+            new_doc = parse(new)
+            if new_doc["participant_errors"]:
+                return 400, {"error": " / ".join(new_doc["participant_errors"])}
+            if act == "save" and body.get("mtime") and abs(float(body["mtime"]) - p.stat().st_mtime) > 0.001:
                 return 409, {"error": "그사이 다른 곳(AI 등)에서 파일이 바뀌었습니다. 다시 불러온 뒤 고쳐 주세요."}
+            if new_doc["participants"] != doc["participants"]:
+                if run and (run.get("status") == "running" or any(
+                        H.RUNNER.busy(f"{project}/{w.get('room')}") for w in (run.get("jobs") or {}).values())):
+                    return 409, {"error": "먼저 일시정지하고 작업자가 멈춘 뒤 참여 AI를 바꿔 주세요."}
+                if run and run.get("status") == "paused":
+                    # 멈춘 작업은 재개 시 남은 항목부터 다시 맡긴다. 이전 점검·투표는 새 명단에 적용하지 않는다.
+                    run.update(jobs={}, reviewed=[], votes={}, hold=None, lap=1, lap_fixes=[], prev_fixes=[])
+                    if run.get("pm") not in new_doc["participants"]:
+                        run.update(pm=None, pm_reason="참여 AI 변경")
+                    if run.get("phase") in ("review", "vote"):
+                        run["phase"] = "work"
+                    save_run(project, pid, run)
+                if agent_id(new_doc["header"].get("PM", "")) not in new_doc["participants"]:
+                    new = set_header(new, "PM", "자동")
+        if act == "save":
             old_state = doc["header"].get("상태", STATE_DRAFT)
             if parse(new)["header"].get("상태", STATE_DRAFT) != old_state:
                 new = set_header(new, "상태", old_state)   # 상태 줄은 MAGI만 바꾼다
             write_text(project, pid, new)
+        elif act == "set_participants":
+            write_text(project, pid, new)
+            log_line(project, pid, "참여 AI 변경: " + ", ".join(name(a) for a in new_doc["participants"]))
         elif act == "set_pm":
             label = pm_label(body.get("pm", ""))
+            if agent_id(label) and agent_id(label) not in doc["participants"]:
+                return 400, {"error": "PM은 이 제안서의 참여 AI 중에서 선택해 주세요."}
             write_text(project, pid, set_header(text, "PM", label))
             if run and run.get("status") in ("running", "paused") and agent_id(label):
                 run.update(pm=agent_id(label), pm_reason="사용자 지정")
@@ -505,7 +555,7 @@ def approve(project: str, pid: str) -> tuple[int, dict]:
         return 400, {"error": "형식 오류: " + " / ".join(doc["errors"] or ["체크리스트 항목이 없습니다."])}
     pm, why = choose_pm(project, doc)
     if not pm:
-        return 409, {"error": "지금 부를 수 있는 AI가 없습니다(모두 소진)."}
+        return 409, {"error": "선택한 참여 AI 중 지금 부를 수 있는 AI가 없습니다(소진·참여 제외)."}
     ready = not assignment_errors(doc)
     run = {"pid": pid, "status": "running", "phase": "work" if ready else "distribute", "pm": pm, "pm_reason": why,
            "bp": first_open_bp(doc), "lap": 1, "reviewed": [], "lap_fixes": [], "prev_fixes": [], "votes": {},
@@ -672,6 +722,8 @@ def PROJECT_GIT(project: str) -> bool:
 def dispatch(project: str, pid: str, run: dict, agent: str, kind: str, text: str, watch: list[str] | None = None,
              **extra) -> bool:
     """그 AI의 작업 방에 지시를 남기고 작업자를 띄운다. 이미 일하고 있으면 False."""
+    if agent not in parse(read_text(project, pid))["participants"]:
+        return False
     jobs = jobs_of(run)
     if agent in jobs:
         return False
@@ -694,7 +746,7 @@ def dispatch(project: str, pid: str, run: dict, agent: str, kind: str, text: str
 
 
 def ensure_pm(project: str, pid: str, run: dict, doc: dict) -> str | None:
-    pool = available()
+    pool = participant_pool(doc)
     if run.get("pm") in pool:
         return run["pm"]
     old = run.get("pm")
@@ -806,12 +858,14 @@ def absorb(project: str, pid: str, run: dict, w: dict, res: dict) -> None:
 # ---------------- 다음 걸음
 
 def decide(project: str, pid: str, run: dict, doc: dict) -> None:
-    pool = available()
+    if doc["participant_errors"]:
+        return pause(project, pid, run, " / ".join(doc["participant_errors"]))
+    pool = participant_pool(doc)
     if not pool:
         if run.get("idle_note") != "all_out":
             run["idle_note"] = "all_out"
             save_run(project, pid, run)
-            log_line(project, pid, "모든 AI가 소진 — 한 명이라도 돌아오면 이어 감")
+            log_line(project, pid, "선택한 참여 AI가 모두 소진·제외 상태 — 참여 AI가 돌아오면 이어 감")
         return
     if run.pop("idle_note", None):
         save_run(project, pid, run)
@@ -849,7 +903,7 @@ def do_distribute(project: str, pid: str, run: dict, doc: dict) -> None:
     pm = ensure_pm(project, pid, run, doc)
     if not pm:
         return
-    names = ", ".join(name(a) for a in available())
+    names = ", ".join(name(a) for a in participant_pool(doc))
     text = (f"[MAGI 제안서 {pid}] 이 제안서의 PM을 맡아 주세요. 지금은 분배 단계입니다.\n"
             f"- 파일: {rel(project, pid)}\n"
             f"- 체크리스트의 모든 항목에 `담당`(지금 쓸 수 있는 AI: {names}), `파일`, `검증`을 적고, "
@@ -1006,7 +1060,7 @@ def do_vote(project: str, pid: str, run: dict, doc: dict, sec: dict, pool: list[
                 + "- 지금 상태로 다음 구간에 넘어가도 되는지 판단해 주세요. 파일은 고치지 말아 주세요.\n"
                   "마지막 줄에 정확히 하나를 적어 주세요: `투표: 넘어감 — 사유` / `투표: 보류 — 사유`")
         return dispatch(project, pid, run, agent, "vote", text)
-    votes = {a: v for a, v in run["votes"].items() if not v.get("abstain")}
+    votes = {a: v for a, v in run["votes"].items() if a in doc["participants"] and not v.get("abstain")}
     yes = sum(1 for v in votes.values() if v["yes"])
     if not votes:
         return pause(project, pid, run, f"{sec['bp']} 투표에 참여한 AI가 없습니다")

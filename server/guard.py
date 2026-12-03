@@ -24,6 +24,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 
 SEP = r"(?:^|[;&|`(\n]|&&|\|\|)\s*(?:sudo\s+)?"
 DELETE_CMD = re.compile(
@@ -49,26 +50,29 @@ SHELL_TOOLS = {"Bash", "run_command", "shell", "exec_command"}
 
 
 def roots() -> list[str]:
-    out = [os.path.realpath(p) for p in os.environ.get("MAGI_ROOTS", "").split(os.pathsep) if p]
-    return out + [os.path.realpath("/tmp"), os.path.realpath(os.environ.get("TMPDIR", "/tmp"))]
+    out = [os.path.normcase(os.path.realpath(p)) for p in os.environ.get("MAGI_ROOTS", "").split(os.pathsep) if p]
+    tmp = os.path.normcase(os.path.realpath(tempfile.gettempdir()))
+    if tmp not in out:
+        out.append(tmp)
+    return out
 
 
 def outside(path: str) -> bool:
     if not path:
         return False
-    p = os.path.realpath(os.path.expanduser(path))
+    p = os.path.normcase(os.path.realpath(os.path.expanduser(path)))
     return not any(p == r or p.startswith(r + os.sep) for r in roots())
 
 
 def denied_roots() -> list[str]:
     """MAGI_DENY: 승인과 상관없이 절대 고치지 못하는 폴더(제안서 작업자에게 MAGI 허브 폴더)."""
-    return [os.path.realpath(p) for p in os.environ.get("MAGI_DENY", "").split(os.pathsep) if p]
+    return [os.path.normcase(os.path.realpath(p)) for p in os.environ.get("MAGI_DENY", "").split(os.pathsep) if p]
 
 
 def in_denied(path: str) -> bool:
     if not path:
         return False
-    p = os.path.realpath(os.path.expanduser(path))
+    p = os.path.normcase(os.path.realpath(os.path.expanduser(path)))
     return any(p == r or p.startswith(r + os.sep) for r in denied_roots())
 
 

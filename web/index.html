@@ -664,6 +664,8 @@ textarea::placeholder { color: var(--dim); }
 .pr-pm { display: flex !important; flex-direction: row !important; align-items: center; gap: 6px; font-size: 12.5px; color: var(--quiet); white-space: nowrap; }
 .pr-pm select { padding: 4px 8px; border-radius: 7px; border: 1px solid var(--line2); background: var(--bg); color: var(--ink); font: inherit; font-size: 12.5px; }
 .pr-pm-note { color: var(--quiet); font-size: 11.5px; width: 100%; text-align: right; }
+.pr-participants { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--quiet); }
+.pr-participants label { display: inline-flex; flex-direction: row; align-items: center; gap: 4px; }
 .pr-phase { font-size: 12.5px; color: var(--quiet); min-height: 18px; }
 .pr-phase b { color: var(--ink); }
 .pr-warn-text { color: #f3c776; }
@@ -905,7 +907,7 @@ textarea::placeholder { color: var(--dim); }
 <script>
 const $ = s => document.querySelector(s);
 let S = { project: null, thread: null, threads: [], agents: [], user: "사용자", picked: [], round: null, doneInRound: [],
-          defSum: null, ctxN: 40, overflow: false, pending: [], pendingApproval: null, sending: false, turns: 1,
+          defSum: null, ctxN: 40, overflow: false, pending: [], pendingApproval: null, sending: false, turns: 1, execution: "sequential",
           decided: {}, loadId: 0, unread: new Set(), changed: new Set() };
 const agentOf = id => S.agents.find(a => a.id === id) || { name: String(id || ""), color: "" };
 const qs = o => new URLSearchParams(o).toString();
@@ -1107,13 +1109,16 @@ function clearDraftIfUnchanged(project, thread, text) {
 function tabKey(project = S.project, thread = S.thread) { return project && thread ? `${project}:${thread}` : null; }
 function saveTabMem(project = S.project, thread = S.thread) {
   const key = tabKey(project, thread); if (!key) return;
-  TAB_MEM.set(key, { pending: S.pending, picked: [...S.picked], turns: S.turns });
+  TAB_MEM.set(key, { pending: S.pending, picked: [...S.picked], turns: S.turns, execution: S.execution });
 }
 function restoreTabMem(project, thread) {
   const mem = TAB_MEM.get(tabKey(project, thread));
   S.pending = mem?.pending || [];
   S.picked = [...(mem?.picked || [])];
   S.turns = mem?.turns || 1;
+  let saved = "sequential";
+  try { saved = localStorage.getItem(`magi:execution:${tabKey(project, thread)}`) || saved; } catch (e) {}
+  S.execution = (mem?.execution || saved) === "parallel" ? "parallel" : "sequential";
 }
 function removeSentAttachments(list, ids) {
   for (let i = list.length - 1; i >= 0; i--) {
@@ -1207,6 +1212,7 @@ async function reviseMessage(message, action) {
     saveDraft(); grow(); $("#text").focus();
     if (restored.targets) S.picked = [...restored.targets];
     S.turns = restored.turns || 1;
+    S.execution = restored.execution === "parallel" || restored.mode === "parallel" ? "parallel" : "sequential";
     S.pending = attachments.map(f => ({ id: f.id, name: f.name, size: f.size, state: "ok" }));
     S.revisedSend = true;
     drawChips(); drawPending();
@@ -1263,7 +1269,46 @@ function refreshApprovalCards() {
   }
 }
 
+function drawLive() {
+  const log = $("#log"), r = S.round;
+  const lives = r?.execution === "parallel" ? Object.values(r.lives || {}) : (r?.live ? [r.live] : []);
+  const ids = new Set(lives.map(live => `live-response-${live.agent}`));
+  log.querySelectorAll(".live-response").forEach(el => { if (!ids.has(el.id)) el.remove(); });
+  const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 100;
+  for (const live of lives) {
+    let el = document.getElementById(`live-response-${live.agent}`);
+    if (!el) {
+      log.querySelector(".empty")?.remove();
+      el = document.createElement("div"); el.id = `live-response-${live.agent}`; el.className = "msg agent live-response";
+      el.innerHTML = '<div class="who"></div><div class="bubble"><div class="live-activity"></div><div class="live-text"></div></div>';
+      el.querySelector(".live-activity").style.cssText = "color:var(--dim);font-size:12px;margin-bottom:8px";
+      el.querySelector(".live-text").style.cssText = "white-space:pre-wrap;overflow-wrap:anywhere";
+      log.appendChild(el);
+    }
+    const a = agentOf(live.agent);
+    el.style.setProperty("--c", a.color);
+    el.querySelector(".who").textContent = `${a.name} · 생성 중`;
+    el.querySelector(".live-activity").textContent = live.activity || "응답 준비 중";
+    el.querySelector(".live-text").textContent = live.text || "";
+  }
+  if (nearBottom) log.scrollTop = log.scrollHeight;
+}
+
+function applyLiveEvent(ev) {
+  if (!S.round) return;
+  if (S.round.execution === "parallel") {
+    const lives = S.round.lives ||= {};
+    if (ev.live) lives[ev.live.agent] = ev.live;
+    else if (lives[ev.agent]?.id === ev.id) delete lives[ev.agent];
+  } else {
+    if (ev.live) S.round.live = ev.live;
+    else if (S.round.live?.id === ev.id) S.round.live = null;
+  }
+  drawLive();
+}
+
 function drawStatus() {
+  drawLive();
   const st = $("#status"), r = S.round, btn = $("#send");
   if (!r || !r.order?.length) {
     btn.textContent = "보내기"; btn.classList.remove("stop");
@@ -1285,13 +1330,23 @@ function drawStatus() {
   }
   const elapsed = r.started ? ` · ${Math.max(0, Math.floor(Date.now() / 1000 - r.started))}초` : "";
   st.innerHTML = r.order.map(id => {
-    const a = agentOf(id), now = id === r.current, done = S.doneInRound.includes(id);
+    const a = agentOf(id), now = r.execution === "parallel" ? r.active?.includes(id) : id === r.current, done = S.doneInRound.includes(id);
     return `<span class="step ${now ? "now" : ""} ${done ? "done" : ""}" style="--c:${a.color}">${esc(a.name)}${now ? '<span class="dots"></span>' : ""}</span>`;
-  }).join("→") + (r.total > 1 ? ` <span class="tag">${r.turn}/${r.total}턴</span>` : "") + `<span>응답 생성 중${elapsed}</span>`;
+  }).join(r.execution === "parallel" ? " · " : "→") + (r.total > 1 ? ` <span class="tag">${r.turn}/${r.total}턴</span>` : "") + `<span>응답 생성 중${elapsed}</span>`;
 }
 
 function drawChips() {
   const box = $("#chips"); box.innerHTML = "";
+  const execution = document.createElement("span"); execution.className = "seg";
+  execution.setAttribute("role", "group"); execution.setAttribute("aria-label", "응답 방식");
+  execution.title = "순차: 앞 답변을 읽고 이어서 응답 · 동시: 같은 맥락에서 독립 응답. 파일 수정은 첫 AI 담당. 연속 턴은 수정 뒤 동시 검토";
+  execution.innerHTML = [["sequential", "순차"], ["parallel", "동시"]].map(([value, label]) => `<button type="button" data-execution="${value}" class="${S.execution === value ? "on" : ""}" aria-pressed="${S.execution === value}">${label}</button>`).join("");
+  execution.querySelectorAll("button").forEach(b => b.onclick = () => {
+    S.execution = b.dataset.execution;
+    try { localStorage.setItem(`magi:execution:${tabKey()}`, S.execution); } catch (e) {}
+    saveTabMem(); drawChips();
+  });
+  box.appendChild(execution);
   const seg = document.createElement("span"); seg.className = "seg"; seg.title = "연속 턴: 2턴부터 1턴 논의 → 첫 발언자가 수정 → 나머지가 diff 점검 → 마지막 턴 최종 수정";
   const opts = [1, 2, 3]; if (!opts.includes(S.turns)) opts.push(S.turns);
   seg.innerHTML = `<span class="lbl">턴</span>` + opts.map(n => `<button class="${n === S.turns ? "on" : ""}" data-n="${n}">${n}</button>`).join("") + `<button data-n="+" title="직접 입력">＋</button>`;
@@ -1315,7 +1370,9 @@ function drawChips() {
     box.appendChild(b);
   }
   const h = document.createElement("span"); h.className = "hint";
-  h.textContent = (S.turns > 1 ? `${S.turns}턴 · ` : "") + (S.picked.length === 0 ? "셋 다 · 순서 자동" : S.picked.length === 1 ? `${agentOf(S.picked[0]).name}에게만` : "누른 순서대로");
+  h.textContent = (S.turns > 1 ? `${S.turns}턴 · ` : "") + (S.execution === "parallel" && S.picked.length !== 1
+    ? (S.turns > 1 ? "동시 계획 · 수정 후 동시 검토" : "같은 맥락으로 동시 응답 · 수정은 첫 AI")
+    : S.picked.length === 0 ? "셋 다 · 순서 자동" : S.picked.length === 1 ? `${agentOf(S.picked[0]).name}에게만` : "누른 순서대로");
   box.appendChild(h);
 }
 
@@ -1912,9 +1969,11 @@ async function drawProposalDetail(main, box, keepEditor) {
   const run = p.run || {}, st = p.state, running = run.status === "running", paused = run.status === "paused";
   const pmNow = (p.header.PM || "자동").trim();
   const agents = (PR.list?.agents || []);
-  const pmOpts = [`<option value="auto"${!agents.find(a => a.name === pmNow) ? " selected" : ""}>자동 (추천 → 점수 → 무작위)</option>`]
-    .concat(agents.map(a => `<option value="${a.id}"${a.name === pmNow ? " selected" : ""}>${esc(a.name)}</option>`)).join("");
-  const out = agents.filter(a => !(p.available || []).includes(a.id)).map(a => a.name);
+  const participants = p.participants || agents.map(a => a.id);
+  const pmAgents = agents.filter(a => participants.includes(a.id));
+  const pmOpts = [`<option value="auto"${!pmAgents.find(a => a.name === pmNow || a.id === pmNow) ? " selected" : ""}>자동 (추천 → 점수 → 무작위)</option>`]
+    .concat(pmAgents.map(a => `<option value="${a.id}"${a.name === pmNow || a.id === pmNow ? " selected" : ""}>${esc(a.name)}</option>`)).join("");
+  const out = pmAgents.filter(a => !(p.available || []).includes(a.id)).map(a => a.name);
   let phase = "";
   if (running) {
     const jobs = Object.entries(run.jobs || {});
@@ -1946,6 +2005,11 @@ async function drawProposalDetail(main, box, keepEditor) {
       <label class="pr-pm">PM <select id="pr-pm">${pmOpts}</select></label>
       ${run.pm ? `<small class="pr-pm-note">현재 PM: ${esc(agentOf(run.pm).name)} (${esc(run.pm_reason || "")})</small>` : ""}
     </div>
+    <div class="pr-participants" role="group" aria-label="참여 AI"><span>참여 AI</span>
+      ${agents.map(a => `<label><input type="checkbox" data-participant="${esc(a.id)}"${participants.includes(a.id) ? " checked" : ""}${running ? " disabled" : ""}>${esc(a.name)}</label>`).join("")}
+      <button type="button" class="mini-btn" id="pr-participants-save"${running ? " disabled" : ""}>참여 AI 저장</button>
+      <small>${running ? "변경하려면 먼저 일시정지해 주세요." : "한 명만 선택해도 진행할 수 있어요. PM·작업·점검·투표에 적용돼요."}</small>
+    </div>
     <div class="pr-phase">${phase}${out.length ? ` <span class="pr-out">명단 밖(소진): ${esc(out.join(", "))}</span>` : ""}</div>
     <div class="prop-acts">${acts.join("")}</div>
     ${warn}
@@ -1966,6 +2030,16 @@ async function drawProposalDetail(main, box, keepEditor) {
     const { r, d } = await postUi("/api/proposals", { project: S.project, action: "set_pm", id: p.id, pm: e.target.value });
     if (!r.ok) alert(uiSaveError(d, r.status));
     drawProposals(box, true);
+  };
+  $("#pr-participants-save").onclick = async e => {
+    const selected = [...main.querySelectorAll("[data-participant]:checked")].map(el => el.dataset.participant);
+    if (!selected.length) return alert("참여 AI를 한 명 이상 선택해 주세요.");
+    if (PR.dirty) return alert("원문 편집을 먼저 저장한 뒤 참여 AI를 변경해 주세요.");
+    e.target.disabled = true;
+    const { r, d } = await postUi("/api/proposals", { project: S.project, action: "set_participants", id: p.id, participants: selected });
+    e.target.disabled = false;
+    if (!r.ok) return alert(uiSaveError(d, r.status));
+    drawProposals(box);
   };
   main.querySelectorAll("[data-act]").forEach(b => b.onclick = async () => {
     const act = b.dataset.act;
@@ -3321,11 +3395,11 @@ async function send() {
   if ((!text && !ids.length) || S.sending) return;
   const project = S.project, thread = S.thread;
   const pending = S.pending;
-  const targets = [...S.picked], turns = S.turns;
+  const targets = [...S.picked], turns = S.turns, execution = S.execution;
   S.sending = true;
   try {
     const res = await fetch("/api/send", { method: "POST", body: JSON.stringify({
-      project, thread, text, attachments: ids, targets, ordered: targets.length > 1, turns, revised: !!S.revisedSend }) });
+      project, thread, text, attachments: ids, targets, ordered: targets.length > 1, turns, execution, revised: !!S.revisedSend }) });
     if (res.ok) {
       clearDraftIfUnchanged(project, thread, draft);
       resetSentTab(project, thread, pending, ids);
@@ -3648,13 +3722,15 @@ function listen() {
       }
       return;
     }
-    if (ev.type === "message") {
+    if (ev.type === "live") {
+      applyLiveEvent(ev);
+    } else if (ev.type === "message") {
       addMsg(ev.message);
       if (ev.message.agent && S.round) { S.doneInRound.push(ev.message.agent); drawStatus(); }
     } else if (ev.type === "status") {
       if (S.round && ev.turn && ev.turn !== S.round.turn) S.doneInRound = [];
       if (ev.state === "idle") { S.round = null; S.doneInRound = []; refreshThreads().then(() => load(S.project, S.thread)); }
-      else { if (ev.state === "round") S.doneInRound = []; S.round = { order: ev.order, current: ev.current, kind: ev.kind, turn: ev.turn, total: ev.total, started: ev.started, state: ev.state, owner: ev.owner }; }
+      else { if (ev.state === "round") S.doneInRound = []; const live = S.round?.live, lives = S.round?.lives; S.round = { order: ev.order, current: ev.current, kind: ev.kind, turn: ev.turn, total: ev.total, started: ev.started, state: ev.state, owner: ev.owner, execution: ev.execution, active: ev.active, lives: ev.execution === "parallel" ? (lives || {}) : {}, live: live?.agent === ev.current ? live : null }; }
       refreshApprovalCards();   // 카드 잠금은 상태가 바뀔 때만 다시 그린다(1초 타이머에서는 하지 않음).
       drawStatus();
       if (CHG.open) loadChanges();

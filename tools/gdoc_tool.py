@@ -108,7 +108,10 @@ def _save_token(tok: dict) -> None:
     DATA.mkdir(parents=True, exist_ok=True)
     tmp = TOKEN_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(tok, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.chmod(0o600)
+    try:
+        tmp.chmod(0o600)
+    except OSError:
+        pass
     tmp.replace(TOKEN_FILE)
 
 
