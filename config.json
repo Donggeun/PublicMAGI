@@ -1,0 +1,227 @@
+{
+  "user_name": "사용자",
+  "host": "127.0.0.1",
+  "allow": "lan",
+  "port": 8765,
+  "logs_dir": "./logs",
+  "data_dir": "./data",
+  "timeout_seconds": 600,
+  "context_messages": 12,
+  "context_chars_per_message": 2000,
+  "diff_limit_chars": 6000,
+  "projects": [
+    {
+      "name": "MyProject",
+      "path": ".",
+      "vcs": "git",
+      "rules": [],
+      "meetings": "Docs/Meetings",
+      "docs": {
+        "daily": "Docs/Operations/Updates",
+        "worklogs": "Docs/Worklogs",
+        "milestones": "Docs/Operations/Weekly",
+        "qa": "Docs/QA",
+        "proposals": "Docs/Proposals"
+      },
+      "tools": []
+    }
+  ],
+  "agents": {
+    "claude": {
+      "name": "클로드",
+      "aliases": [
+        "Claude"
+      ],
+      "color": "#d97757",
+      "default_model": "claude-opus-5-5",
+      "abilities": "코드 수정, MCP 도구 연동(Google Sheets·Drive 등)",
+      "command": [
+        "claude",
+        "-p",
+        "--permission-mode",
+        "acceptEdits",
+        "--allowedTools",
+        "Read,Grep,Glob,Edit,Write,MultiEdit,NotebookEdit,TodoWrite,Task,Bash,WebFetch,WebSearch,mcp__unityMCP,mcp__UnityMCP",
+        "--settings",
+        "{claude_settings}",
+        "--add-dir",
+        "{magi}"
+      ],
+      "read_command": [
+        "claude",
+        "-p",
+        "--allowedTools",
+        "Read,Grep,Glob,ListMcpResourcesTool,ReadMcpResourceTool,mcp__UnityMCP__read_console,mcp__UnityMCP__find_gameobjects,mcp__UnityMCP__find_in_file",
+        "--add-dir",
+        "{magi}"
+      ],
+      "models": [
+        { "id": "auto", "label": "자동 (수정 Opus · 검토 Sonnet)" },
+        { "id": "claude-opus-5-5", "label": "Claude Opus 5.5" },
+        { "id": "claude-sonnet-5-5", "label": "Claude Sonnet 5.5" },
+        { "id": "claude-fable-5-1[1m]", "label": "Claude Fable 5.1 (1M)" },
+        { "id": "opus", "label": "Opus (CLI 별칭)" },
+        { "id": "sonnet", "label": "Sonnet (CLI 별칭)" },
+        { "id": "haiku", "label": "Haiku (CLI 별칭)" }
+      ],
+      "model_args": [
+        "--model",
+        "{model}"
+      ],
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "effort_args": [
+        "--effort",
+        "{effort}"
+      ],
+      "auto": {
+        "write": { "model": "claude-opus-5-5", "effort": "medium" },
+        "read": { "model": "claude-sonnet-5-5", "effort": "low" },
+        "summary": { "model": "claude-sonnet-5-5", "effort": "low" }
+      },
+      "env": { "ENABLE_CLAUDEAI_MCP_SERVERS": "false" },
+      "context_tokens": 200000
+    },
+    "codex": {
+      "name": "코덱스",
+      "aliases": [
+        "Codex"
+      ],
+      "color": "#10a37f",
+      "default_model": "gpt-6.1-sol",
+      "abilities": "코드 수정, 구글 시트·문서 수정(tools/gdoc_tool.py 공용 API 도구)",
+      "command": [
+        "codex",
+        "exec",
+        "--sandbox",
+        "workspace-write",
+        "-c",
+        "sandbox_workspace_write.network_access=true",
+        "-c",
+        "features.network_proxy.domains={localhost=\"allow\",\"127.0.0.1\"=\"allow\",\"::1\"=\"allow\",\"oauth2.googleapis.com\"=\"allow\",\"sheets.googleapis.com\"=\"allow\",\"docs.googleapis.com\"=\"allow\",\"www.googleapis.com\"=\"allow\"}",
+        "--add-dir",
+        "{magi}",
+        "--skip-git-repo-check",
+        "-o",
+        "{out}",
+        "-"
+      ],
+      "read_command": [
+        "codex",
+        "exec",
+        "--sandbox",
+        "read-only",
+        "--skip-git-repo-check",
+        "-o",
+        "{out}",
+        "-"
+      ],
+      "models": [
+        { "id": "auto", "label": "자동 (수정 Terra · 검토 Sol)" },
+        { "id": "gpt-6.1-sol", "label": "GPT-6.1 Sol (최신 차세대)" },
+        { "id": "gpt-5.6-terra", "label": "GPT-5.6 Terra (기본)" },
+        { "id": "gpt-5.6-sol", "label": "GPT-5.6 Sol" }
+      ],
+      "model_args": [
+        "-m",
+        "{model}"
+      ],
+      "efforts": [
+        "minimal",
+        "low",
+        "medium",
+        "high"
+      ],
+      "effort_args": [
+        "-c",
+        "model_reasoning_effort=\"{effort}\""
+      ],
+      "auto": {
+        "write": { "model": "gpt-5.6-terra", "effort": "medium" },
+        "read": { "model": "gpt-6.1-sol", "effort": "low" },
+        "summary": { "model": "gpt-6.1-sol", "effort": "low" }
+      },
+      "context_tokens": 272000
+    },
+    "gemini": {
+      "name": "제미나이",
+      "aliases": [
+        "Gemini",
+        "안티그래비티",
+        "Antigravity"
+      ],
+      "color": "#4285f4",
+      "default_model": "gemini-4-neon-high",
+      "limit_groups": [
+        { "id": "argon", "label": "Argon", "models": ["gemini-4-argon"], "windows": ["7d"], "fallback": "gemini-3.8-flash-high" },
+        { "id": "claude_gpt", "label": "Claude·GPT 모델", "models": ["claude-", "gpt-"], "windows": ["5h", "7d"] }
+      ],
+      "abilities": "코드 수정·분석, 구글 시트·문서 직접 수정(gsheets/gdocs 플러그인 또는 tools/gdoc_tool.py)",
+      "command": [
+        "agy",
+        "-p",
+        "{prompt}",
+        "--mode",
+        "accept-edits",
+        "--add-dir",
+        "{magi}"
+      ],
+      "prompt_note": "터미널(셸) 명령은 실행할 수 없다. 파일이 필요하면 파일 읽기 도구만 쓰고, 꼭 필요하지 않으면 대화 내용만으로 답한다.",
+      "read_command": [
+        "agy",
+        "-p",
+        "{prompt}",
+        "--mode",
+        "plan",
+        "--sandbox",
+        "--add-dir",
+        "{magi}"
+      ],
+      "models": [
+        { "id": "auto", "label": "자동 (수정 Argon · 검토 Flash)" },
+        { "id": "gemini-4-neon-high", "label": "Gemini 4 Neon High" },
+        { "id": "gemini-4-neon-xhigh", "label": "Gemini 4 Neon XHigh" },
+        { "id": "gemini-4-neon-medium", "label": "Gemini 4 Neon Medium" },
+        { "id": "gemini-4-neon-low", "label": "Gemini 4 Neon Low" },
+        { "id": "gemini-4-carbon-high", "label": "Gemini 4 Carbon High" },
+        { "id": "gemini-4-carbon-medium", "label": "Gemini 4 Carbon Medium" },
+        { "id": "gemini-4-carbon-low", "label": "Gemini 4 Carbon Low" },
+        { "id": "gemini-3.8-flash-high", "label": "Gemini 3.8 Flash (High)" },
+        { "id": "gemini-3.8-flash-medium", "label": "Gemini 3.8 Flash (Medium)" },
+        { "id": "gemini-3.8-flash-low", "label": "Gemini 3.8 Flash (Low)" },
+        { "id": "gemini-4-argon-high", "label": "Gemini 4 Argon (High)" },
+        { "id": "gemini-4-argon-medium", "label": "Gemini 4 Argon (Medium)" },
+        { "id": "gemini-4-argon-low", "label": "Gemini 4 Argon (Low)" },
+        { "id": "gemini-4-hydrogen-high", "label": "Gemini 4 Hydrogen (High)" },
+        { "id": "gemini-4-hydrogen-xhigh", "label": "Gemini 4 Hydrogen (XHigh)" },
+        { "id": "gemini-4-hydrogen-medium", "label": "Gemini 4 Hydrogen (Medium)" },
+        { "id": "gemini-4-hydrogen-low", "label": "Gemini 4 Hydrogen (Low)" },
+        { "id": "gemini-pro-orchestrator-g1-pro", "label": "Orchestrator (Argon)" },
+        { "id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)" },
+        { "id": "claude-sonnet-5-5-high", "label": "Claude Sonnet 5.5 (High)" },
+        { "id": "gpt-oss-120b-medium", "label": "GPT-OSS 120B (Medium)" }
+      ],
+      "models_command": [
+        "agy",
+        "models"
+      ],
+      "model_args": [
+        "--model",
+        "{model}"
+      ],
+      "efforts": [],
+      "auto": {
+        "write": { "model": "gemini-4-argon-medium" },
+        "read": { "model": "gemini-3.8-flash-low" },
+        "summary": { "model": "gemini-3.8-flash-low" }
+      },
+      "context_tokens": 1000000
+    }
+  },
+  "max_turns": 10
+}

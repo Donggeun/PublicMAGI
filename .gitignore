@@ -1,0 +1,23 @@
+# macOS
+.DS_Store
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Node
+node_modules/
+
+# 실행 중 생기는 파일
+logs/
+*.log
+.env
+config.local.json
+
+# 실행 상태
+data/
+
+# 허브가 만드는 제미나이 가드 훅
+.agents/hooks.json

@@ -1,0 +1,14 @@
+#!/bin/bash
+# MAGI 실행 아이콘: 허브가 이미 켜져 있으면 브라우저만 열고, 꺼져 있으면 터미널에서 MAGI.command로 켠다.
+MAGI_DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
+PORT=$(/usr/bin/python3 -c 'import json,os,sys
+d=sys.argv[1]; c=json.load(open(os.path.join(d,"config.json")))
+p=os.path.join(d,"config.local.json")
+if os.path.exists(p): c.update(json.load(open(p)))
+print(c.get("port",8765))' "$MAGI_DIR" 2>/dev/null)
+PORT=${PORT:-8765}
+if /usr/sbin/lsof -ti tcp:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+  open "http://127.0.0.1:$PORT/"
+else
+  open -a Terminal "$MAGI_DIR/MAGI.command"
+fi
