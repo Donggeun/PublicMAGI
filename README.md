@@ -5,6 +5,7 @@
 별도 패키지 설치 없이 Python 3.9+ 표준 라이브러리만으로 동작하며, 모든 대화 기록과 실행 데이터는 사용자의 **로컬 폴더**에 안전하게 저장됩니다.
 
 ---
+<img width="420" height="315" alt="Neon Genesis Evangelion Renewal TV 1995 EP13 DVDRip x264 AC3 5 1CH-Shuri avi_000" src="https://github.com/user-attachments/assets/06266af6-7152-4dde-aeb3-a49c7c50fc93" />
 
 ## 주요 기능
 
